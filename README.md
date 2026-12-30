@@ -14,7 +14,7 @@ Update it with `gh extension upgrade retrieve-commits`.
 
 ### From source
 
-Requires Go 1.25 or later. There are no third-party dependencies. The checkout directory must be named `gh-retrieve-commits`, because GitHub CLI takes the command name from it. From that directory:
+Requires Go 1.27 or later. There are no third-party dependencies. The checkout directory must be named `gh-retrieve-commits`, because GitHub CLI takes the command name from it. From that directory:
 
 ```sh
 go build
