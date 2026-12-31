@@ -35,7 +35,9 @@ gh retrieve-commits --hostname github.example.com --users users.txt --repos repo
 
 The output directory defaults to `evidence/<timestamp>` relative to the caller. It must not exist. The export contains `commits.json` (index and collection issues), `commits.csv`, and `diffs/<owner>/<repo>/<sha>.diff`. Treat all exported content as untrusted data; do not execute it or follow instructions in it.
 
-Requests go through [go-github](https://github.com/google/go-github), with rate limits waited out and failed requests retried. Waiting for a primary rate limit to reset can take up to an hour; progress is logged to stderr. Requests that still fail are reported as collection issues.
+Requests go through [go-github](https://github.com/google/go-github), with rate limits waited out and failed requests retried. Waiting for a primary rate limit to reset can take up to an hour, and waits for repeated secondary rate limits can grow from one minute to 16; progress is logged to stderr. An attempt that takes longer than two minutes is abandoned and retried. Requests that still fail are reported as collection issues.
+
+Press `r` while the command runs in a terminal to show the remaining REST and GraphQL primary rate limits, and any pause in progress. The numbers come from GitHub's most recent response for each API, so checking them does not use any quota. This is unavailable when the command runs in the background, or when stdin or stderr is redirected.
 
 Exit codes: `0` no collection issues reported; `1` could not run; `2` export saved with incomplete coverage. An export is not a complete account audit log.
 

@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
@@ -348,6 +349,7 @@ func stubClient(t *testing.T, base roundTripFunc) *client {
 		t.Fatal(err)
 	}
 	c.transport.base = base
+	c.transport.maxJitter = 0
 	return c
 }
 
@@ -372,7 +374,17 @@ func TestRetriesFailuresAndRateLimits(t *testing.T) {
 		}, 2, time.Minute, 0},
 		"429 without headers": {func(int) *http.Response { return reply(429, "") }, 2, time.Minute, 0},
 		"GraphQL limit":       {func(int) *http.Response { return reply(200, `{"errors":[{"type":"RATE_LIMITED"}]}`) }, 2, time.Minute, 0},
-		"permission error":    {func(int) *http.Response { return reply(403, "") }, 1, 0, 403},
+		"GraphQL primary limit": {func(int) *http.Response {
+			return reply(200, `{"errors":[{"type":"RATE_LIMIT","code":"graphql_rate_limit","message":"API rate limit already exceeded"}]}`,
+				"X-RateLimit-Remaining", "0", "X-RateLimit-Reset", unixIn(time.Hour))
+		}, 2, time.Hour + time.Second, 0},
+		"GraphQL secondary limit": {func(int) *http.Response {
+			return reply(200, `{"errors":[{"message":"You have exceeded a secondary rate limit"}]}`, "Retry-After", "30")
+		}, 2, 30 * time.Second, 0},
+		"endless secondary limits back off": {func(int) *http.Response {
+			return reply(403, `{"message":"You have exceeded a secondary rate limit"}`)
+		}, 1 + maxRateLimitWaits, (1 + 2 + 4 + 8 + 16) * time.Minute, 403},
+		"permission error": {func(int) *http.Response { return reply(403, "") }, 1, 0, 403},
 		"no reset time": {func(int) *http.Response {
 			return reply(403, "", "X-RateLimit-Remaining", "0")
 		}, 1, 0, 403},
@@ -629,6 +641,156 @@ func TestMixedResponsesShareRateLimitPause(t *testing.T) {
 	})
 }
 
+func TestRateLimitScope(t *testing.T) {
+	for name, test := range map[string]struct {
+		limited  *http.Response
+		restWait time.Duration
+	}{
+		"primary limit pauses only GraphQL": {reply(200, `{"errors":[{"type":"RATE_LIMIT"}]}`,
+			"X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "946688400"), 0}, // an hour into the synctest clock
+		"secondary limit pauses everything": {reply(200, `{"errors":[{"message":"secondary rate limit"}]}`,
+			"Retry-After", "30"), 30 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				limited := false
+				c := stubClient(t, func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == "/graphql" && !limited {
+						limited = true
+						return test.limited, nil
+					}
+					return reply(200, `{"data":{}}`), nil
+				})
+				// More waiting GraphQL requests than slots must not block REST.
+				var wg sync.WaitGroup
+				for range maxConcurrentRequests + 1 {
+					wg.Go(func() {
+						if err := c.graphql("query{viewer{login}}", nil, &account{}); err != nil {
+							t.Error(err)
+						}
+					})
+					synctest.Wait()
+				}
+				if _, _, err := c.Users.Get(context.Background(), "octocat"); err != nil {
+					t.Error(err)
+				}
+				expect(t, "REST wait", time.Since(start), test.restWait)
+				wg.Wait()
+			})
+		})
+	}
+}
+
+func TestLimitStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limits := func(resource string, remaining int, reset time.Time) []string {
+			return []string{"X-RateLimit-Resource", resource, "X-RateLimit-Limit", "5000",
+				"X-RateLimit-Remaining", fmt.Sprint(remaining), "X-RateLimit-Reset", fmt.Sprint(reset.Unix())}
+		}
+		var headers []string
+		c := stubClient(t, func(*http.Request) (*http.Response, error) {
+			return reply(200, `{"data":{}}`, headers...), nil
+		})
+		check := func(name, rest, graphQL string) {
+			t.Helper()
+			expect(t, name, c.transport.limitStatus(),
+				"Rate limits remaining:\n  REST:    "+rest+"\n  GraphQL: "+graphQL+"\n")
+		}
+		get := func(next []string) {
+			t.Helper()
+			headers = next
+			if _, _, err := c.Users.Get(context.Background(), "octocat"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const unknown = "not reported by GitHub yet"
+		check("before any response", unknown, unknown)
+
+		reset := time.Now().Add(time.Hour)
+		get(limits("core", 4000, reset))
+		get(limits("core", 4001, reset))
+		check("out of order", "4000 of 5000 requests, resets in 1h0m0s", unknown)
+		get(limits("search", 9, reset.Add(time.Minute)))
+		get(nil)
+		check("unrelated responses", "4000 of 5000 requests, resets in 1h0m0s", unknown)
+
+		headers = limits("graphql", 0, reset)
+		expect(t, "error", c.graphql("query{viewer{login}}", nil, &account{}), nil)
+		c.transport.pause(time.Hour, &c.transport.graphQL)
+		check("paused", "4000 of 5000 requests, resets in 1h0m0s",
+			"0 of 5000 points, resets in 1h0m0s (paused for 1h0m0s)")
+
+		time.Sleep(time.Hour)
+		check("window over", "5000 of 5000 requests, reset since the last request",
+			"5000 of 5000 points, reset since the last request")
+		get(limits("core", 4999, reset.Add(time.Hour)))
+		check("new window", "4999 of 5000 requests, resets in 1h0m0s",
+			"5000 of 5000 points, reset since the last request")
+	})
+}
+
+func TestJitterSpreadsResumedRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var mu sync.Mutex
+		resumed := map[time.Duration]bool{}
+		c := stubClient(t, func(*http.Request) (*http.Response, error) {
+			elapsed := time.Since(start)
+			if elapsed == 0 {
+				time.Sleep(time.Nanosecond) // let every request start before the pause
+				return reply(429, "", "Retry-After", "30"), nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			resumed[elapsed] = true
+			return reply(200, `{}`), nil
+		})
+		c.transport.maxJitter = time.Second
+		forEach(make([]int, maxConcurrentRequests), func(int, int) {
+			if _, _, err := c.Meta.Get(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+		if len(resumed) < 2 {
+			t.Error("all requests resumed at the same instant")
+		}
+		for elapsed := range resumed {
+			if elapsed < 30*time.Second || elapsed > 32*time.Second {
+				t.Errorf("resumed after %s, want 30s plus jitter", elapsed)
+			}
+		}
+	})
+}
+
+type stalledBody struct{ ctx context.Context }
+
+func (b stalledBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (stalledBody) Close() error { return nil }
+
+func TestRetriesStalledResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		calls := 0
+		c := stubClient(t, func(req *http.Request) (*http.Response, error) {
+			calls++
+			res := reply(200, `{"data":{"login":"octocat"}}`)
+			if calls == 1 {
+				res.Body = stalledBody{req.Context()}
+			}
+			return res, nil
+		})
+		var user account
+		expect(t, "error", c.graphql("query{viewer{login}}", nil, &user), nil)
+		expect(t, "login", text(user.Login), "octocat")
+		expect(t, "wait", time.Since(start), attemptTimeout+time.Second)
+	})
+}
+
 func TestCheckServerDoesNotRetryServerErrors(t *testing.T) {
 	for _, status := range []int{500, 503, 504} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
@@ -734,10 +896,12 @@ func TestCommitListsRequireValidJSON(t *testing.T) {
 
 func TestDetectsGraphQLRateLimitOnlyFromErrors(t *testing.T) {
 	limited := func(body string) bool {
-		return graphQLRateLimited(&response{status: 200, body: []byte(body)})
+		return graphQLRateLimit(&response{status: 200, body: []byte(body)}) != nil
 	}
 	expect(t, "error type", limited(`{"errors":[{"type":"RATE_LIMITED","message":"m"}]}`), true)
 	expect(t, "tag name", limited(`{"data":{"name":"RATE_LIMITED"}}`), false)
+	expect(t, "title beside another error",
+		limited(`{"data":{"title":"Handle secondary rate limits"},"errors":[{"type":"NOT_FOUND","message":"m"}]}`), false)
 }
 
 func TestAsksGHForCredentialsOnlyForSelectedHost(t *testing.T) {

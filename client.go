@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,9 +24,10 @@ import (
 )
 
 const (
-	maxConcurrentRequests = 10
+	maxConcurrentRequests = 10 // for each of REST and GraphQL
 	maxRetries            = 3
 	maxRateLimitWaits     = 5
+	attemptTimeout        = 2 * time.Minute
 )
 
 var hostPattern = regexp.MustCompile(`^[a-z\d]([a-z\d.-]*[a-z\d])?(:\d+)?$`)
@@ -75,7 +77,13 @@ func newClient(baseURL, token string) (*client, error) {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	base.MaxIdleConnsPerHost = maxConcurrentRequests
 	base.ResponseHeaderTimeout = time.Minute
-	transport := &transport{base: base, retryDelay: time.Second, slots: make(chan struct{}, maxConcurrentRequests)}
+	transport := &transport{
+		base:       base,
+		retryDelay: time.Second,
+		maxJitter:  time.Second,
+		rest:       quota{slots: make(chan struct{}, maxConcurrentRequests)},
+		graphQL:    quota{slots: make(chan struct{}, maxConcurrentRequests)},
+	}
 	root := baseURL + "/"
 	api, err := github.NewClient(
 		github.WithURLs(&root, nil),
@@ -104,29 +112,56 @@ type noRetryKey struct{}
 type transport struct {
 	base       http.RoundTripper
 	retryDelay time.Duration
-	slots      chan struct{}
+	maxJitter  time.Duration
 
-	mu       sync.Mutex
+	mu            sync.Mutex // guards resumeAt and primary in both quotas
+	rest, graphQL quota
+}
+
+// quota tracks REST and GraphQL separately because each has its own primary
+// rate limit. Separate slots keep one from blocking the other while it waits.
+type quota struct {
+	slots    chan struct{}
 	resumeAt time.Time
+	primary  primaryLimit
+}
+
+// primaryLimit is the state GitHub last reported. It is zero until then.
+type primaryLimit struct {
+	limit, remaining int
+	reset            time.Time
+}
+
+func (t *transport) quotaFor(req *http.Request) *quota {
+	if req.URL.Path == "/graphql" || req.URL.Path == "/api/graphql" {
+		return &t.graphQL
+	}
+	return &t.rest
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	t.slots <- struct{}{}
-	defer func() { <-t.slots }()
+	q := t.quotaFor(req)
+	q.slots <- struct{}{}
+	defer func() { <-q.slots }()
 
 	retries := maxRetries
 	if req.Context().Value(noRetryKey{}) != nil {
 		retries = 0
 	}
 	for attempt, waits := 0, 0; ; {
-		t.waitForRateLimit()
+		t.waitForRateLimit(q)
 		res, body, err := t.sendOnce(req)
 		if err == nil {
-			kind, wait := rateLimit(&response{res.StatusCode, res.Header, body})
+			t.recordLimit(q, res.Header)
+			kind, wait := rateLimit(&response{res.StatusCode, res.Header, body}, waits)
 			if wait > 0 && waits < maxRateLimitWaits {
 				waits++
 				log.Printf("%s rate limit on %s %s; waiting %s", kind, req.Method, req.URL, wait.Round(time.Second))
-				t.pause(wait)
+				if kind == "Primary" {
+					t.pause(wait, q)
+				} else {
+					t.pause(wait, &t.rest, &t.graphQL)
+				}
 				continue
 			}
 			if res.StatusCode < 500 {
@@ -143,34 +178,87 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				delay = max(delay, time.Duration(seconds)*time.Second)
 			}
 		}
-		time.Sleep(delay)
+		time.Sleep(delay + t.jitter())
 	}
 }
 
-// A rate limit applies to the whole token, so it pauses every request.
-func (t *transport) pause(wait time.Duration) {
+// jitter keeps requests that waited together from all resuming at once.
+func (t *transport) jitter() time.Duration { return rand.N(t.maxJitter + 1) }
+
+func (t *transport) pause(wait time.Duration, quotas ...*quota) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if until := time.Now().Add(wait); until.After(t.resumeAt) {
-		t.resumeAt = until
+	until := time.Now().Add(wait)
+	for _, q := range quotas {
+		if until.After(q.resumeAt) {
+			q.resumeAt = until
+		}
 	}
 }
 
-func (t *transport) waitForRateLimit() {
+func (t *transport) waitForRateLimit(q *quota) {
 	for {
 		t.mu.Lock()
-		wait := time.Until(t.resumeAt)
+		wait := time.Until(q.resumeAt)
 		t.mu.Unlock()
 		if wait <= 0 {
 			return
 		}
-		time.Sleep(wait)
+		time.Sleep(wait + t.jitter())
 	}
 }
 
-// sendOnce buffers the response, so a connection lost midway is also retried.
+func (t *transport) recordLimit(q *quota, header http.Header) {
+	// Some REST endpoints have a limit of their own.
+	if resource := header.Get("X-RateLimit-Resource"); q == &t.rest && resource != "" && resource != "core" {
+		return
+	}
+	limit, limitErr := strconv.Atoi(header.Get("X-RateLimit-Limit"))
+	remaining, remainingErr := strconv.Atoi(header.Get("X-RateLimit-Remaining"))
+	reset, resetErr := strconv.ParseInt(header.Get("X-RateLimit-Reset"), 10, 64)
+	if limitErr != nil || remainingErr != nil || resetErr != nil {
+		return
+	}
+	latest := primaryLimit{limit, remaining, time.Unix(reset, 0)}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// Concurrent responses can arrive out of order.
+	if latest.reset.After(q.primary.reset) ||
+		(latest.reset.Equal(q.primary.reset) && latest.remaining < q.primary.remaining) {
+		q.primary = latest
+	}
+}
+
+// limitStatus describes both primary rate limits without sending a request.
+func (t *transport) limitStatus() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return "Rate limits remaining:\n" +
+		"  REST:    " + t.rest.status("requests") + "\n" +
+		"  GraphQL: " + t.graphQL.status("points") + "\n"
+}
+
+func (q *quota) status(unit string) string {
+	status := "not reported by GitHub yet"
+	if p := q.primary; !p.reset.IsZero() {
+		if left := time.Until(p.reset); left > 0 {
+			status = fmt.Sprintf("%d of %d %s, resets in %s", p.remaining, p.limit, unit, left.Round(time.Second))
+		} else {
+			status = fmt.Sprintf("%d of %d %s, reset since the last request", p.limit, p.limit, unit)
+		}
+	}
+	if wait := time.Until(q.resumeAt); wait > 0 {
+		status += fmt.Sprintf(" (paused for %s)", wait.Round(time.Second))
+	}
+	return status
+}
+
+// sendOnce buffers the response, so a connection lost or stalled midway is also
+// retried.
 func (t *transport) sendOnce(req *http.Request) (*http.Response, []byte, error) {
-	attempt := req.Clone(req.Context())
+	ctx, cancel := context.WithTimeout(req.Context(), attemptTimeout)
+	defer cancel()
+	attempt := req.Clone(ctx)
 	if req.GetBody != nil {
 		body, err := req.GetBody()
 		if err != nil {
@@ -191,9 +279,20 @@ func (t *transport) sendOnce(req *http.Request) (*http.Response, []byte, error) 
 	return res, body, nil
 }
 
-func rateLimit(res *response) (kind string, wait time.Duration) {
-	limited := res.status == http.StatusForbidden || res.status == http.StatusTooManyRequests
-	if !limited && !graphQLRateLimited(res) {
+// rateLimit returns how long to wait before retrying, or 0 if res was not rate
+// limited. waits is how many times this request has already waited.
+func rateLimit(res *response, waits int) (kind string, wait time.Duration) {
+	var secondary bool
+	switch res.status {
+	case http.StatusForbidden, http.StatusTooManyRequests:
+		secondary = isSecondaryLimit(errorMessage(res))
+	case http.StatusOK:
+		limit := graphQLRateLimit(res)
+		if limit == nil {
+			return "", 0
+		}
+		secondary = isSecondaryLimit(limit.Message)
+	default:
 		return "", 0
 	}
 	if seconds, err := strconv.Atoi(res.header.Get("Retry-After")); err == nil {
@@ -201,39 +300,48 @@ func rateLimit(res *response) (kind string, wait time.Duration) {
 	}
 	if res.header.Get("X-RateLimit-Remaining") == "0" {
 		if reset, err := strconv.ParseInt(res.header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
-			return "Primary", max(time.Until(time.Unix(reset, 0))+time.Second, time.Second)
+			kind = "Primary"
+			if secondary {
+				kind = "Secondary"
+			}
+			return kind, max(time.Until(time.Unix(reset, 0))+time.Second, time.Second)
 		}
 	}
-	if !limited || res.status == http.StatusTooManyRequests ||
-		strings.Contains(strings.ToLower(errorMessage(res)), "secondary rate") {
-		return "Secondary", time.Minute
+	if secondary || res.status != http.StatusForbidden {
+		return "Secondary", time.Minute << waits
 	}
 	return "", 0
 }
 
+func isSecondaryLimit(message string) bool {
+	return strings.Contains(strings.ToLower(message), "secondary rate")
+}
+
 type graphQLError struct {
 	Type    string `json:"type"`
+	Code    string `json:"code"`
 	Message string `json:"message"`
 }
 
-// GraphQL reports an exhausted rate limit with a 200 response.
-func graphQLRateLimited(res *response) bool {
-	if res.status != http.StatusOK || !bytes.HasPrefix(bytes.TrimSpace(res.body), []byte("{")) ||
-		!bytes.Contains(res.body, []byte("RATE_LIMITED")) {
-		return false
+// graphQLRateLimit returns the rate limit error in a 200 response, or nil.
+// GitHub has used more than one type for primary limits, and secondary limits
+// may be identifiable only by their message.
+func graphQLRateLimit(res *response) *graphQLError {
+	if !bytes.HasPrefix(bytes.TrimSpace(res.body), []byte("{")) || !bytes.Contains(res.body, []byte(`"errors"`)) {
+		return nil
 	}
 	var body struct {
 		Errors []graphQLError `json:"errors"`
 	}
 	if json.Unmarshal(res.body, &body) != nil {
-		return false
+		return nil
 	}
 	for _, e := range body.Errors {
-		if e.Type == "RATE_LIMITED" {
-			return true
+		if e.Type == "RATE_LIMITED" || e.Type == "RATE_LIMIT" || e.Code == "graphql_rate_limit" || isSecondaryLimit(e.Message) {
+			return &e
 		}
 	}
-	return false
+	return nil
 }
 
 func errorMessage(res *response) string {

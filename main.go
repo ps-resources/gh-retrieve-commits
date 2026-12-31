@@ -37,6 +37,9 @@ Uses GitHub CLI authentication for that host. To sign in:
 A private certificate authority must be in the system trust store.
 GHES 3.10 and older cannot report pushes, so removed commits will be missed there.
 
+Press r while it runs in a terminal to show the remaining REST and GraphQL rate
+limits.
+
 Output: commits.csv, commits.json, and diffs/<owner>/<repo>/<sha>.diff
 Exit code: 0 complete, 1 could not run, 2 finished but some data is missing.`
 
@@ -279,6 +282,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	c, err := newClient(apiURLFor(opts.host), token)
 	if err != nil {
 		return fail(err)
+	}
+	stop, ok := watchKeys(os.Stdin, stderr, func(key byte) {
+		if key == 'r' || key == 'R' {
+			fmt.Fprint(stderr, c.transport.limitStatus())
+		}
+	})
+	if ok {
+		defer stop()
+		fmt.Fprintln(stderr, "Press r to show remaining rate limits.")
 	}
 	complete, err := export(c, opts, stdout, stderr)
 	if err != nil {
