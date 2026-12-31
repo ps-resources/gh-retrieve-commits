@@ -4,14 +4,15 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/url"
 	"path"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/octokit/go-sdk/pkg/github/repos"
+	"github.com/octokit/go-sdk/pkg/github/repos/item/item/activity"
 )
 
 const (
@@ -308,8 +309,8 @@ func isZeroSHA(sha string) bool { return sha == "" || strings.Trim(sha, "0") == 
 
 func (c *collector) name() string { return c.owner + "/" + c.repo }
 
-func (c *collector) path(format string, args ...any) string {
-	return "/repos/" + c.name() + fmt.Sprintf(format, args...)
+func (c *collector) api() *repos.ItemRepoItemRequestBuilder {
+	return c.client.api.Repos().ByOwnerId(c.owner).ByRepoId(c.repo)
 }
 
 func (c *collector) report(step, message string) {
@@ -337,18 +338,15 @@ func (c *collector) track(commit apiCommit) *foundCommit {
 	return record
 }
 
-func pageQuery(page int) url.Values {
-	return url.Values{"per_page": {strconv.Itoa(pageSize)}, "page": {strconv.Itoa(page)}}
-}
-
 func (c *collector) compare(base, head string) ([]apiCommit, error) {
 	var commits []apiCommit
-	for page := 1; ; page++ {
+	for page := int32(1); ; page++ {
 		var data struct {
 			TotalCommits int         `json:"total_commits"`
 			Commits      []apiCommit `json:"commits"`
 		}
-		if err := c.client.get(c.path("/compare/%s...%s", base, head), pageQuery(page), &data); err != nil {
+		query := repos.ItemItemCompareWithBaseheadItemRequestBuilderGetQueryParameters{Page: &page, Per_page: new(int32(pageSize))}
+		if err := get(c.client, c.api().Compare().ByBasehead(base+"..."+head), query, &data); err != nil {
 			return nil, err
 		}
 		commits = append(commits, data.Commits...)
@@ -360,11 +358,10 @@ func (c *collector) compare(base, head string) ([]apiCommit, error) {
 
 func (c *collector) history(head string) ([]apiCommit, error) {
 	var commits []apiCommit
-	for page := 1; page <= historyPageCap; page++ {
-		query := pageQuery(page)
-		query.Set("sha", head)
+	for page := int32(1); page <= historyPageCap; page++ {
+		query := repos.ItemItemCommitsRequestBuilderGetQueryParameters{Sha: &head, Page: &page, Per_page: new(int32(pageSize))}
 		var data []apiCommit
-		if err := c.client.get(c.path("/commits"), query, &data); err != nil {
+		if err := get(c.client, c.api().Commits(), query, &data); err != nil {
 			return nil, err
 		}
 		commits = append(commits, data...)
@@ -395,20 +392,22 @@ func (c *collector) commitsSince(base, head, step string) (commits []apiCommit, 
 
 func (c *collector) listActivity() []activityEvent {
 	// Activity after --until is kept so older default-branch tips can be worked out.
-	var activity []activityEvent
+	var events []activityEvent
 	c.attempt("repository activity", func() error {
-		query := url.Values{"per_page": {strconv.Itoa(pageSize)}, "direction": {"desc"}}
-		return paginate(c.client, c.path("/activity"), query, func(page []activityEvent) bool {
+		query := repos.ItemItemActivityRequestBuilderGetQueryParameters{
+			Direction: new(activity.DESC_GETDIRECTIONQUERYPARAMETERTYPE), Per_page: new(int32(pageSize)),
+		}
+		return paginate(c.client, c.api().Activity(), query, func(page []activityEvent) bool {
 			for _, event := range page {
 				if c.window.startsBy(event.Timestamp) {
-					activity = append(activity, event)
+					events = append(events, event)
 				}
 			}
 			return len(page) == 0 || c.window.startsBy(page[len(page)-1].Timestamp)
 		})
 	})
-	slices.Reverse(activity)
-	return activity
+	slices.Reverse(events)
+	return events
 }
 
 func (c *collector) variables(cursor *string) map[string]any {
@@ -565,7 +564,7 @@ func (c *collector) run() []commitRecord {
 	var repository struct {
 		DefaultBranch string `json:"default_branch"`
 	}
-	if !c.attempt("repository", func() error { return c.client.get(c.path(""), nil, &repository) }) {
+	if !c.attempt("repository", func() error { return get(c.client, c.api(), noQuery{}, &repository) }) {
 		return nil
 	}
 	defaultBranch := repository.DefaultBranch
@@ -573,7 +572,8 @@ func (c *collector) run() []commitRecord {
 
 	var branches []branch
 	c.attempt("list branches", func() (err error) {
-		branches, err = listAll[branch](c.client, c.path("/branches"), url.Values{"per_page": {strconv.Itoa(pageSize)}})
+		branches, err = listAll[branch](c.client, c.api().Branches(),
+			repos.ItemItemBranchesRequestBuilderGetQueryParameters{Per_page: new(int32(pageSize))})
 		return err
 	})
 	defaultTip := ""
@@ -597,9 +597,8 @@ func (c *collector) run() []commitRecord {
 	wg.Go(func() { tags = c.listRecentTags() })
 	wg.Go(func() {
 		c.attempt("default branch commits", func() (err error) {
-			defaultCommits, err = listAll[apiCommit](c.client, c.path("/commits"), url.Values{
-				"sha": {defaultTip}, "per_page": {strconv.Itoa(pageSize)},
-				"since": {isoTime(c.window.since)}, "until": {isoTime(c.window.until)},
+			defaultCommits, err = listAll[apiCommit](c.client, c.api().Commits(), repos.ItemItemCommitsRequestBuilderGetQueryParameters{
+				Sha: &defaultTip, Per_page: new(int32(pageSize)), Since: &c.window.since, Until: &c.window.until,
 			})
 			return err
 		})
@@ -717,8 +716,8 @@ func (c *collector) run() []commitRecord {
 		}
 		step := fmt.Sprintf("PR #%d", pull.Number)
 		c.attempt(step+" commits", func() (err error) {
-			pullCommits[i], err = listAll[apiCommit](c.client, c.path("/pulls/%d/commits", pull.Number),
-				url.Values{"per_page": {strconv.Itoa(pageSize)}})
+			pullCommits[i], err = listAll[apiCommit](c.client, c.api().Pulls().ByPull_number(int32(pull.Number)).Commits(),
+				repos.ItemItemPullsItemCommitsRequestBuilderGetQueryParameters{Per_page: new(int32(pageSize))})
 			return err
 		})
 		if len(pullCommits[i]) >= pullCommitCap {
@@ -794,7 +793,8 @@ func (l *locations) of(sha string) string {
 		Status string `json:"status"`
 	}
 	known := l.client.attempt("locate "+sha, func() error {
-		err := l.client.client.get(l.client.path("/compare/%s...%s", sha, l.defaultTip), url.Values{"per_page": {"1"}}, &data)
+		err := get(l.client.client, l.client.api().Compare().ByBasehead(sha+"..."+l.defaultTip),
+			repos.ItemItemCompareWithBaseheadItemRequestBuilderGetQueryParameters{Per_page: new(int32(1))}, &data)
 		if hasStatus(err, http.StatusNotFound) {
 			return nil
 		}
@@ -817,9 +817,10 @@ func (l *locations) of(sha string) string {
 // details returns the commit's stats with its complete, paginated file list.
 func (c *collector) details(sha string) (apiCommit, error) {
 	var commit apiCommit
-	for page := 1; ; page++ {
+	for page := int32(1); ; page++ {
 		var data apiCommit
-		if err := c.client.get(c.path("/commits/%s", sha), pageQuery(page), &data); err != nil {
+		query := repos.ItemItemCommitsCommit_shaItemRequestBuilderGetQueryParameters{Page: &page, Per_page: new(int32(pageSize))}
+		if err := get(c.client, c.api().Commits().ByCommit_shaId(sha), query, &data); err != nil {
 			return apiCommit{}, err
 		}
 		count := len(data.Files)
@@ -851,7 +852,7 @@ func (c *collector) describe(match *foundCommit, places *locations) commitRecord
 	})
 	wg.Go(func() {
 		haveDiff = c.attempt("diff of "+sha, func() (err error) {
-			diff, err = c.client.getDiff(c.path("/commits/%s", sha))
+			diff, err = getDiff(c.client, c.api().Commits().ByCommit_shaId(sha))
 			return err
 		})
 	})

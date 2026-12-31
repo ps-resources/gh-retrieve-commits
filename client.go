@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +14,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	abs "github.com/microsoft/kiota-abstractions-go"
+	kiotahttp "github.com/microsoft/kiota-http-go"
+	"github.com/octokit/go-sdk/pkg/authentication"
+	"github.com/octokit/go-sdk/pkg/github"
+	"github.com/octokit/go-sdk/pkg/handlers"
 )
 
 const (
@@ -43,29 +49,45 @@ func hasStatus(err error, status int) bool {
 }
 
 type client struct {
-	baseURL    string
-	token      string
-	http       *http.Client
-	log        io.Writer
-	retryDelay time.Duration
-	slots      chan struct{}
-
-	mu       sync.Mutex
-	resumeAt time.Time
+	baseURL   string
+	api       *github.ApiClient
+	transport *transport
+	slots     chan struct{}
 }
 
-func newClient(baseURL, token string, log io.Writer) *client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConnsPerHost = maxConcurrentRequests
-	transport.ResponseHeaderTimeout = time.Minute
-	return &client{
-		baseURL:    baseURL,
-		token:      token,
-		http:       &http.Client{Transport: transport},
-		log:        log,
-		retryDelay: time.Second,
-		slots:      make(chan struct{}, maxConcurrentRequests),
+// newClient assembles the SDK client from its parts because pkg.NewApiClient
+// does not accept a transport.
+func newClient(baseURL, token string) (*client, error) {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.MaxIdleConnsPerHost = maxConcurrentRequests
+	base.ResponseHeaderTimeout = time.Minute
+	transport := &transport{base: base, retryDelay: time.Second}
+
+	retry := kiotahttp.NewRetryHandlerWithOptions(kiotahttp.RetryHandlerOptions{
+		MaxRetries:   maxRetries,
+		DelaySeconds: 2,
+		ShouldRetry: func(_ time.Duration, _ int, req *http.Request, res *http.Response) bool {
+			// The rate limit handler has already dealt with 429s.
+			return stateOf(req).maxRetries > 0 && res.StatusCode != http.StatusTooManyRequests
+		},
+	})
+	adapter, err := kiotahttp.NewNetHttpRequestAdapterWithParseNodeFactoryAndSerializationWriterFactoryAndHttpClient(
+		authentication.NewTokenProvider(
+			authentication.WithTokenAuthentication(token),
+			authentication.WithUserAgent("gh-retrieve-commits"),
+		), nil, nil,
+		&http.Client{Transport: kiotahttp.NewCustomTransportWithParentTransport(transport, retry, handlers.NewRateLimitHandler())},
+	)
+	if err != nil {
+		return nil, err
 	}
+	adapter.SetBaseUrl(baseURL)
+	return &client{
+		baseURL:   baseURL,
+		api:       github.NewApiClient(adapter),
+		transport: transport,
+		slots:     make(chan struct{}, maxConcurrentRequests),
+	}, nil
 }
 
 type response struct {
@@ -74,80 +96,115 @@ type response struct {
 	body   []byte
 }
 
-func (c *client) sendOnce(method, target, accept string, payload []byte) (*response, error) {
-	c.slots <- struct{}{}
-	defer func() { <-c.slots }()
+type stateKey struct{}
 
-	req, err := http.NewRequest(method, target, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
+// requestState bounds the work done for one request across the SDK's retries.
+type requestState struct {
+	body                       []byte
+	maxRetries, retries, waits int
+}
+
+func stateOf(req *http.Request) *requestState {
+	return req.Context().Value(stateKey{}).(*requestState)
+}
+
+// transport sits beneath the SDK's handlers and covers what they do not. The
+// retry handler only knows 429, 503 and 504, so other server errors and
+// connection failures are retried here. The rate limit handler only knows
+// GitHub's rate limit headers, retries forever, and panics if the reset time is
+// missing, so every rate limit is rewritten into headers it can act on.
+type transport struct {
+	base       http.RoundTripper
+	retryDelay time.Duration
+}
+
+func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	state := stateOf(req)
+	for {
+		res, body, err := t.sendOnce(req, state.body)
+		if err == nil && (res.StatusCode < 500 || res.StatusCode == http.StatusServiceUnavailable ||
+			res.StatusCode == http.StatusGatewayTimeout) {
+			state.signalRateLimit(res, body)
+			return res, nil
+		}
+		if state.retries >= state.maxRetries {
+			return res, err
+		}
+		state.retries++
+		time.Sleep(t.retryDelay * time.Duration(state.retries*state.retries))
 	}
-	req.Header.Set("Accept", accept)
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("User-Agent", "gh-retrieve-commits")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
+}
+
+// sendOnce buffers the response, so a connection lost midway is also retried.
+func (t *transport) sendOnce(req *http.Request, payload []byte) (*http.Response, []byte, error) {
+	attempt := req.Clone(req.Context())
+	if req.Body != nil {
+		attempt.Body = io.NopCloser(bytes.NewReader(payload))
+		attempt.ContentLength = int64(len(payload))
 	}
-	res, err := c.http.Do(req)
+	res, err := t.base.RoundTrip(attempt)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
+		return nil, nil, err
+	}
+	res.Body = io.NopCloser(bytes.NewReader(body))
+	return res, body, nil
+}
+
+func (s *requestState) signalRateLimit(res *http.Response, body []byte) {
+	kind, wait := rateLimit(&response{res.StatusCode, res.Header, body})
+	if wait == 0 && res.StatusCode != http.StatusForbidden && res.StatusCode != http.StatusTooManyRequests {
+		return
+	}
+	// Without these headers the SDK returns the response instead of waiting.
+	res.Header.Del("Retry-After")
+	res.Header.Del("X-RateLimit-Remaining")
+	if wait == 0 || s.waits >= maxRateLimitWaits {
+		return
+	}
+	s.waits++
+	if res.StatusCode == http.StatusOK {
+		res.StatusCode = http.StatusForbidden
+	}
+	if kind == "Primary" {
+		res.Header.Set("X-RateLimit-Remaining", "0")
+		res.Header.Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(wait).Unix(), 10))
+	} else {
+		res.Header.Set("Retry-After", strconv.Itoa(int(wait.Seconds())))
+	}
+}
+
+// send holds its slot while the SDK waits. A rate limit applies to the whole
+// token, so this keeps queued requests from running into it too.
+func (c *client) send(info *abs.RequestInformation, accept string, retries int) (*response, error) {
+	c.slots <- struct{}{}
+	defer func() { <-c.slots }()
+
+	info.Headers.Remove("Accept")
+	info.Headers.Add("Accept", accept)
+	var res *response
+	native := abs.NewRequestHandlerOption()
+	native.SetResponseHandler(func(raw any, _ abs.ErrorMappings) (any, error) {
+		reply := raw.(*http.Response)
+		defer reply.Body.Close()
+		body, err := io.ReadAll(reply.Body)
+		res = &response{reply.StatusCode, reply.Header, body}
+		return nil, err
+	})
+	info.AddRequestOptions([]abs.RequestOption{native})
+
+	ctx := context.WithValue(context.Background(), stateKey{}, &requestState{body: info.Content, maxRetries: retries})
+	if err := c.api.RequestAdapter.SendNoContent(ctx, info, nil); err != nil {
 		return nil, err
 	}
-	return &response{res.StatusCode, res.Header, body}, nil
-}
-
-func (c *client) send(method, target, accept string, payload []byte, retries int) (*response, error) {
-	waits := 0
-	for attempt := 0; ; {
-		c.waitForRateLimit()
-		res, err := c.sendOnce(method, target, accept, payload)
-		if err == nil {
-			if kind, wait := rateLimit(res); wait > 0 && waits < maxRateLimitWaits {
-				waits++
-				fmt.Fprintf(c.log, "%s rate limit on %s %s; waiting %s\n", kind, method, target, wait.Round(time.Second))
-				c.pause(wait)
-				continue
-			}
-			if res.status < 300 {
-				return res, nil
-			}
-			err = &apiError{res.status, errorMessage(res)}
-			if res.status < 500 {
-				return nil, err
-			}
-		}
-		if attempt >= retries {
-			return nil, err
-		}
-		attempt++
-		time.Sleep(c.retryDelay * time.Duration(attempt*attempt))
+	if res.status >= 300 {
+		return nil, &apiError{res.status, errorMessage(res)}
 	}
-}
-
-// A rate limit applies to the whole token, so every request waits for it.
-func (c *client) pause(wait time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if until := time.Now().Add(wait); until.After(c.resumeAt) {
-		c.resumeAt = until
-	}
-}
-
-func (c *client) waitForRateLimit() {
-	for {
-		c.mu.Lock()
-		wait := time.Until(c.resumeAt)
-		c.mu.Unlock()
-		if wait <= 0 {
-			return
-		}
-		time.Sleep(wait)
-	}
+	return res, nil
 }
 
 func rateLimit(res *response) (kind string, wait time.Duration) {
@@ -205,20 +262,38 @@ func errorMessage(res *response) string {
 	return http.StatusText(res.status)
 }
 
-func (c *client) url(path string, query url.Values) string {
-	if len(query) == 0 {
-		return c.baseURL + path
-	}
-	return c.baseURL + path + "?" + query.Encode()
+// endpoint is any of the SDK's request builders that supports GET.
+type endpoint[Q any] interface {
+	ToGetRequestInformation(context.Context, *abs.RequestConfiguration[Q]) (*abs.RequestInformation, error)
 }
 
-func (c *client) getURL(target string, out any) (next string, err error) {
-	res, err := c.send(http.MethodGet, target, acceptJSON, nil, maxRetries)
+type noQuery = abs.DefaultQueryParameters
+
+func newRequest[Q any](e endpoint[Q], query Q) (*abs.RequestInformation, error) {
+	return e.ToGetRequestInformation(context.Background(), &abs.RequestConfiguration[Q]{QueryParameters: &query})
+}
+
+func rawRequest(method abs.HttpMethod, target string) (*abs.RequestInformation, error) {
+	uri, err := url.Parse(target)
+	if err != nil {
+		return nil, err
+	}
+	info := abs.NewRequestInformation()
+	info.Method = method
+	info.SetUri(*uri)
+	return info, nil
+}
+
+// getJSON decodes into this package's types because the SDK's models fail on
+// any commit whose author has a GitHub account.
+func (c *client) getJSON(info *abs.RequestInformation, out any) (next string, err error) {
+	res, err := c.send(info, acceptJSON, maxRetries)
 	if err != nil {
 		return "", err
 	}
 	if err := json.Unmarshal(res.body, out); err != nil {
-		return "", fmt.Errorf("unexpected response from %s: %w", target, err)
+		uri, _ := info.GetUri()
+		return "", fmt.Errorf("unexpected response from %s: %w", uri, err)
 	}
 	if link := nextLink.FindStringSubmatch(res.header.Get("Link")); link != nil {
 		next = link[1]
@@ -226,13 +301,21 @@ func (c *client) getURL(target string, out any) (next string, err error) {
 	return next, nil
 }
 
-func (c *client) get(path string, query url.Values, out any) error {
-	_, err := c.getURL(c.url(path, query), out)
+func get[Q any](c *client, e endpoint[Q], query Q, out any) error {
+	info, err := newRequest(e, query)
+	if err != nil {
+		return err
+	}
+	_, err = c.getJSON(info, out)
 	return err
 }
 
-func (c *client) getDiff(path string) ([]byte, error) {
-	res, err := c.send(http.MethodGet, c.url(path, nil), acceptDiff, nil, maxRetries)
+func getDiff[Q any](c *client, e endpoint[Q]) ([]byte, error) {
+	info, err := newRequest(e, *new(Q))
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.send(info, acceptDiff, maxRetries)
 	if err != nil {
 		return nil, err
 	}
@@ -240,24 +323,25 @@ func (c *client) getDiff(path string) ([]byte, error) {
 }
 
 // paginate follows Link headers until they run out or visit returns false.
-func paginate[T any](c *client, path string, query url.Values, visit func([]T) bool) error {
-	for next := c.url(path, query); next != ""; {
+func paginate[T, Q any](c *client, e endpoint[Q], query Q, visit func([]T) bool) error {
+	info, err := newRequest(e, query)
+	for err == nil {
 		var page []T
-		link, err := c.getURL(next, &page)
-		if err != nil {
+		var next string
+		if next, err = c.getJSON(info, &page); err != nil {
 			return err
 		}
-		if !visit(page) {
+		if !visit(page) || next == "" {
 			return nil
 		}
-		next = link
+		info, err = rawRequest(abs.GET, next)
 	}
-	return nil
+	return err
 }
 
-func listAll[T any](c *client, path string, query url.Values) ([]T, error) {
+func listAll[T, Q any](c *client, e endpoint[Q], query Q) ([]T, error) {
 	var all []T
-	err := paginate(c, path, query, func(page []T) bool {
+	err := paginate(c, e, query, func(page []T) bool {
 		all = append(all, page...)
 		return true
 	})
@@ -267,14 +351,19 @@ func listAll[T any](c *client, path string, query url.Values) ([]T, error) {
 	return all, nil
 }
 
+// graphql posts through the SDK's adapter, as the SDK only generates REST endpoints.
 func (c *client) graphql(query string, variables map[string]any, out any) error {
 	payload, err := json.Marshal(map[string]any{"query": query, "variables": variables})
 	if err != nil {
 		return err
 	}
 	// GHES serves REST from /api/v3 but GraphQL from /api/graphql.
-	target := strings.TrimSuffix(c.baseURL, "/v3") + "/graphql"
-	res, err := c.send(http.MethodPost, target, acceptJSON, payload, maxRetries)
+	info, err := rawRequest(abs.POST, strings.TrimSuffix(c.baseURL, "/v3")+"/graphql")
+	if err != nil {
+		return err
+	}
+	info.SetStreamContentAndContentType(payload, "application/json")
+	res, err := c.send(info, acceptJSON, maxRetries)
 	if err != nil {
 		return err
 	}
@@ -332,7 +421,11 @@ func authToken(host string) (string, error) {
 // checkServer fails early on a bad host or token. It returns the GHES version,
 // or nil elsewhere.
 func (c *client) checkServer() (*string, error) {
-	res, err := c.send(http.MethodGet, c.url("/meta", nil), acceptJSON, nil, 0)
+	info, err := newRequest(c.api.Meta(), noQuery{})
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.send(info, acceptJSON, 0)
 	if hasStatus(err, http.StatusUnauthorized) {
 		return nil, fmt.Errorf("%s rejected the token (401). Use a token created on that host.", c.baseURL)
 	}

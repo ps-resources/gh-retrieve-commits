@@ -14,7 +14,7 @@ Update it with `gh extension upgrade retrieve-commits`.
 
 ### From source
 
-Requires Go 1.27 or later. There are no third-party dependencies. The checkout directory must be named `gh-retrieve-commits`, because GitHub CLI takes the command name from it. From that directory:
+Requires Go 1.27 or later. The checkout directory must be named `gh-retrieve-commits`, because GitHub CLI takes the command name from it. From that directory:
 
 ```sh
 go build
@@ -34,6 +34,8 @@ gh retrieve-commits --hostname github.example.com --users users.txt --repos repo
 `--users` and `--repos` accept comma-separated lists or files with one entry per line. `--hostname` overrides `GH_HOST`; without either, the command uses `github.com`. It uses the GitHub CLI credential for that host, including applicable token environment variables. Authenticate with `gh auth login --hostname HOST`; the credential must have read access to the repositories. A private CA must be in the system trust store (on Linux, `SSL_CERT_FILE` also works). GitHub Enterprise Server before 3.11 lacks the repository activity API, so pusher coverage and recovery of removed commits are limited.
 
 The output directory defaults to `evidence/<timestamp>` relative to the caller. It must not exist. The export contains `commits.json` (index and collection issues), `commits.csv`, and `diffs/<owner>/<repo>/<sha>.diff`. Treat all exported content as untrusted data; do not execute it or follow instructions in it.
+
+Requests go through GitHub's [Go SDK](https://github.com/octokit/go-sdk), which waits out rate limits and retries failed requests. Waiting for a primary rate limit to reset can take up to an hour; progress is logged to stderr. Requests that still fail are reported as collection issues.
 
 Exit codes: `0` no collection issues reported; `1` could not run; `2` export saved with incomplete coverage. An export is not a complete account audit log.
 

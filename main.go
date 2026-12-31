@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -206,7 +205,7 @@ func export(c *client, opts options, stdout, stderr io.Writer) (complete bool, e
 		if strings.Contains(user, "@") {
 			continue
 		}
-		if err := c.get("/users/"+url.PathEscape(user), nil, &account{}); err != nil {
+		if err := get(c, c.api.Users().ByUsername(user), noQuery{}, &account{}); err != nil {
 			result.Issues = append(result.Issues, issue{"-", "user " + user,
 				clean(fmt.Sprintf("Lookup failed (%v): check for a typo, rename, or deleted account", err))})
 		}
@@ -272,7 +271,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	complete, err := export(newClient(apiURLFor(opts.host), token, stderr), opts, stdout, stderr)
+	c, err := newClient(apiURLFor(opts.host), token)
+	if err != nil {
+		return fail(err)
+	}
+	complete, err := export(c, opts, stdout, stderr)
 	if err != nil {
 		return fail(err)
 	}

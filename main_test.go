@@ -13,8 +13,12 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/octokit/go-sdk/pkg/github/repos"
 )
 
 const zeroSHA = "0000000000000000000000000000000000000000"
@@ -154,7 +158,11 @@ func (f *fakeGitHub) start(t *testing.T) *client {
 	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	return newClient(server.URL, "test-token", io.Discard)
+	c, err := newClient(server.URL, "test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 func event(kind, branch, before, after, timestamp, login string) map[string]any {
@@ -315,26 +323,140 @@ func TestExportSavesEvidenceAndReportsMissingDiff(t *testing.T) {
 	}
 }
 
-func TestRetriesServerErrorsAndRateLimits(t *testing.T) {
-	calls := 0
-	replies := []func(http.ResponseWriter){
-		func(w http.ResponseWriter) { w.WriteHeader(502) },
-		func(w http.ResponseWriter) { w.Header().Set("Retry-After", "1"); w.WriteHeader(403) },
-		func(w http.ResponseWriter) { io.WriteString(w, `{"login":"octocat"}`) },
-		func(w http.ResponseWriter) { w.WriteHeader(403) },
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func reply(status int, body string, headers ...string) *http.Response {
+	header := http.Header{}
+	for i := 0; i < len(headers); i += 2 {
+		header.Set(headers[i], headers[i+1])
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		replies[calls](w)
-		calls++
-	}))
-	defer server.Close()
-	c := newClient(server.URL, "test-token", io.Discard)
-	c.retryDelay = time.Millisecond
-	var user account
-	expect(t, "error", c.get("/users/octocat", nil, &user), nil)
-	expect(t, "login", text(user.Login), "octocat")
-	if err := c.get("/users/octocat", nil, &user); !hasStatus(err, 403) || calls != 4 {
-		t.Errorf("permission error = %v after %d calls, want a 403 without retries", err, calls)
+	return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func stubClient(t *testing.T, base roundTripFunc) *client {
+	t.Helper()
+	c, err := newClient("https://api.example.com", "test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.transport.base = base
+	return c
+}
+
+func TestRetriesFailuresAndRateLimits(t *testing.T) {
+	const ok = `{"data":{"login":"octocat"}}`
+	unixIn := func(d time.Duration) string { return fmt.Sprint(time.Now().Add(d).Unix()) }
+	for name, test := range map[string]struct {
+		reply      func(call int) *http.Response // nil drops the connection
+		calls      int
+		wait       time.Duration
+		wantStatus int
+	}{
+		"server error":       {func(int) *http.Response { return reply(502, "<html>") }, 2, time.Second, 0},
+		"dropped connection": {func(int) *http.Response { return nil }, 2, time.Second, 0},
+		"unavailable":        {func(int) *http.Response { return reply(503, "", "Retry-After", "5") }, 2, 5 * time.Second, 0},
+		"retry after":        {func(int) *http.Response { return reply(403, "", "Retry-After", "30") }, 2, 30 * time.Second, 0},
+		"primary limit": {func(int) *http.Response {
+			return reply(403, "", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", unixIn(time.Hour))
+		}, 2, time.Hour + time.Second, 0},
+		"secondary limit without headers": {func(int) *http.Response {
+			return reply(403, `{"message":"You have exceeded a secondary rate limit"}`)
+		}, 2, time.Minute, 0},
+		"429 without headers": {func(int) *http.Response { return reply(429, "") }, 2, time.Minute, 0},
+		"GraphQL limit":       {func(int) *http.Response { return reply(200, `{"errors":[{"type":"RATE_LIMITED"}]}`) }, 2, time.Minute, 0},
+		"permission error":    {func(int) *http.Response { return reply(403, "") }, 1, 0, 403},
+		"no reset time": {func(int) *http.Response {
+			return reply(403, "", "X-RateLimit-Remaining", "0")
+		}, 1, 0, 403},
+		"endless server errors": {func(int) *http.Response { return reply(500, "") }, 1 + maxRetries, 14 * time.Second, 500},
+		"endless unavailable":   {func(int) *http.Response { return reply(503, "", "Retry-After", "5") }, 1 + maxRetries, 15 * time.Second, 503},
+		"endless rate limits, clock ahead of GitHub": {func(int) *http.Response {
+			return reply(429, "", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", unixIn(-time.Hour))
+		}, 1 + maxRateLimitWaits, maxRateLimitWaits * time.Second, 429},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				c := stubClient(t, func(req *http.Request) (*http.Response, error) {
+					calls++
+					if body, _ := io.ReadAll(req.Body); !strings.Contains(string(body), "viewer") {
+						t.Errorf("call %d sent body %q", calls, body)
+					}
+					if calls == 2 && test.wantStatus == 0 {
+						return reply(200, ok), nil
+					}
+					if res := test.reply(calls); res != nil {
+						return res, nil
+					}
+					return nil, io.ErrUnexpectedEOF
+				})
+				start := time.Now()
+				var user account
+				err := c.graphql("query{viewer{login}}", nil, &user)
+				if test.wantStatus == 0 {
+					expect(t, "error", err, nil)
+					expect(t, "login", text(user.Login), "octocat")
+				} else if !hasStatus(err, test.wantStatus) {
+					t.Errorf("error = %v, want HTTP %d", err, test.wantStatus)
+				}
+				expect(t, "calls", calls, test.calls)
+				expect(t, "wait", time.Since(start), test.wait)
+			})
+		})
+	}
+}
+
+func TestQueuedRequestsWaitOutRateLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reset := time.Now().Add(time.Hour)
+		var rejected atomic.Int32
+		c := stubClient(t, func(*http.Request) (*http.Response, error) {
+			if time.Now().Before(reset) {
+				rejected.Add(1)
+				return reply(403, "", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", fmt.Sprint(reset.Unix())), nil
+			}
+			return reply(200, `{}`), nil
+		})
+		forEach(make([]int, 5*maxConcurrentRequests), func(int, int) {
+			if err := get(c, c.api.Meta(), noQuery{}, &account{}); err != nil {
+				t.Error(err)
+			}
+		})
+		expect(t, "rejected requests", rejected.Load(), maxConcurrentRequests)
+	})
+}
+
+func TestSendsExpectedRequests(t *testing.T) {
+	var got []string
+	c := stubClient(t, func(req *http.Request) (*http.Response, error) {
+		expect(t, "Authorization", req.Header["Authorization"], []string{"bearer test-token"})
+		expect(t, "User-Agent", req.Header["User-Agent"], []string{"gh-retrieve-commits"})
+		expect(t, "API version", req.Header["X-Github-Api-Version"], []string{"2022-11-28"})
+		got = append(got, req.Header.Get("Accept")+" "+req.URL.String())
+		return reply(200, `[]`), nil
+	})
+	col := &collector{client: c, owner: "o.w", repo: "r.-_", window: testWindow}
+	col.listActivity()
+	col.history("feature")
+	col.compare("a", "b")
+	getDiff(c, col.api().Commits().ByCommit_shaId("a"))
+	get(c, c.api.Users().ByUsername("a/b"), noQuery{}, &account{})
+	listAll[apiCommit](c, col.api().Commits(), repos.ItemItemCommitsRequestBuilderGetQueryParameters{
+		Since: &testWindow.since, Until: &testWindow.until,
+	})
+	const repo = "https://api.example.com/repos/o.w/r.-_"
+	want := []string{
+		acceptJSON + " " + repo + "/activity?direction=desc&per_page=100",
+		acceptJSON + " " + repo + "/commits?page=1&per_page=100&sha=feature",
+		acceptJSON + " " + repo + "/compare/a...b?page=1&per_page=100",
+		acceptDiff + " " + repo + "/commits/a",
+		acceptJSON + " https://api.example.com/users/a%2Fb",
+		acceptJSON + " " + repo + "/commits?since=2026-12-14T00%3A00%3A00Z&until=2026-12-28T00%3A00%3A00Z",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("requests =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
