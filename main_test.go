@@ -494,6 +494,62 @@ func TestActivityRequiresValidJSON(t *testing.T) {
 	}
 }
 
+func TestBranchPagesRequireValidJSON(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty": "", "whitespace": " \r\n\t", "null": `null`, "null entry": `[null]`,
+		"truncated": `[{"name":`, "trailing data": `[] {}`, "empty page": `[]`,
+		"side branch": `[{"name":"side","commit":{"sha":"side"}}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := (&fakeGitHub{
+				graph: map[string]node{
+					"root": root,
+					"side": {"mallory", "2026-12-20T00:00:00Z", []string{"root"}},
+				},
+				branches: map[string]string{"main": "root", "side": "side"},
+			}).start(t)
+			base := c.transport.base
+			calls := 0
+			c.transport.base = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != "/repos/o/r/branches" {
+					return base.RoundTrip(req)
+				}
+				calls++
+				expect(t, "per page", req.URL.Query().Get("per_page"), "100")
+				switch req.URL.Query().Get("page") {
+				case "1":
+					return reply(200, `[{"name":"main","commit":{"sha":"root"}}]`,
+						"Link", `<https://api.example.com/repos/o/r/branches?page=2>; rel="next"`), nil
+				case "2":
+					return reply(200, body), nil
+				default:
+					t.Errorf("unexpected branch page: %s", req.URL.RawQuery)
+					return reply(500, ""), nil
+				}
+			})
+			commits, issues := collectRepo(c, "o", "r", []string{"mallory"}, testWindow)
+			expect(t, "branch calls", calls, 2)
+			switch name {
+			case "empty page":
+				expect(t, "issues", len(issues), 0)
+				expect(t, "commits", len(commits), 0)
+			case "side branch":
+				expect(t, "issues", len(issues), 0)
+				expect(t, "commit count", len(commits), 1)
+				if len(commits) == 1 {
+					expect(t, "commit SHA", commits[0].SHA, "side")
+				}
+			default:
+				if !slices.ContainsFunc(issues, func(issue issue) bool {
+					return issue.Step == "list branches" && strings.Contains(issue.Message, "unexpected response")
+				}) {
+					t.Errorf("issues = %v, want invalid branch-list response", issues)
+				}
+			}
+		})
+	}
+}
+
 func TestQueuedRequestsWaitOutRateLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reset := time.Now().Add(time.Hour)

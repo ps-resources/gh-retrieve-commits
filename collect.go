@@ -585,12 +585,22 @@ func (c *collector) run() []commitRecord {
 	var branches []*github.Branch
 	c.attempt("list branches", func() error {
 		var all []*github.Branch
-		opts := &github.BranchListOptions{ListOptions: github.ListOptions{PerPage: pageSize}}
-		for branch, err := range c.client.Repositories.ListBranchesIter(ctx, c.owner, c.repo, opts) {
+		for page := 1; page != 0; {
+			var items []*github.Branch
+			res, err := c.client.get(c.path("/branches"), pageQuery(page), &items)
 			if err != nil {
 				return err
 			}
-			all = append(all, branch)
+			if items == nil {
+				return fmt.Errorf("unexpected response: branch list is null")
+			}
+			for _, branch := range items {
+				if branch == nil {
+					return fmt.Errorf("unexpected response: branch list contains a null entry")
+				}
+			}
+			all = append(all, items...)
+			page = res.NextPage
 		}
 		branches = all
 		return nil
