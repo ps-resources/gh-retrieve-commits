@@ -3,10 +3,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -205,9 +207,9 @@ func export(c *client, opts options, stdout, stderr io.Writer) (complete bool, e
 		if strings.Contains(user, "@") {
 			continue
 		}
-		if err := get(c, c.api.Users().ByUsername(user), noQuery{}, &account{}); err != nil {
+		if _, _, err := c.Users.Get(context.Background(), url.PathEscape(user)); err != nil {
 			result.Issues = append(result.Issues, issue{"-", "user " + user,
-				clean(fmt.Sprintf("Lookup failed (%v): check for a typo, rename, or deleted account", err))})
+				clean(fmt.Sprintf("Lookup failed (%s): check for a typo, rename, or deleted account", describe(err)))})
 		}
 	}
 

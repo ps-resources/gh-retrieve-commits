@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -19,7 +21,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/octokit/go-sdk/pkg/github/repos"
+	"github.com/google/go-github/v94/github"
 )
 
 const zeroSHA = "0000000000000000000000000000000000000000"
@@ -140,7 +142,7 @@ func (f *fakeGitHub) start(t *testing.T) *client {
 	})
 	mux.HandleFunc("GET /repos/o/r/commits/{sha}", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.PathValue("sha")
-		if r.Header.Get("Accept") != acceptDiff {
+		if !strings.Contains(r.Header.Get("Accept"), "diff") {
 			send(w, 200, f.view(sha))
 		} else if sha == f.failDiffFor {
 			send(w, 406, map[string]any{"message": "diff too large"})
@@ -372,31 +374,13 @@ func TestRetriesFailuresAndRateLimits(t *testing.T) {
 			return reply(403, "", "X-RateLimit-Remaining", "0")
 		}, 1, 0, 403},
 		"endless server errors": {func(int) *http.Response { return reply(500, "") }, 1 + maxRetries, 14 * time.Second, 500},
-		"endless unavailable":   {func(int) *http.Response { return reply(503, "", "Retry-After", "5") }, 1 + maxRetries, 15 * time.Second, 503},
-		"SDK then transport retries": {func(call int) *http.Response {
-			if call == 1 {
-				return reply(503, "", "Retry-After", "5")
-			}
-			return reply(500, "")
-		}, 1 + maxRetries, 18 * time.Second, 500},
-		"transport then SDK retries": {func(call int) *http.Response {
-			if call == 1 {
-				return reply(500, "")
-			}
-			return reply(504, "", "Retry-After", "5")
-		}, 1 + maxRetries, 11 * time.Second, 504},
-		"alternating retry layers": {func(call int) *http.Response {
-			if call%2 == 1 {
-				return reply(503, "", "Retry-After", "5")
-			}
-			return reply(500, "")
-		}, 1 + maxRetries, 14 * time.Second, 500},
+		"endless unavailable":   {func(int) *http.Response { return reply(503, "", "Retry-After", "5") }, 1 + maxRetries, 19 * time.Second, 503},
 		"rate limits have a separate budget": {func(call int) *http.Response {
 			if call <= maxRetries {
 				return reply(503, "", "Retry-After", "5")
 			}
 			return reply(429, "", "Retry-After", "1")
-		}, 1 + maxRetries + maxRateLimitWaits, 20 * time.Second, 429},
+		}, 1 + maxRetries + maxRateLimitWaits, 24 * time.Second, 429},
 		"endless rate limits, clock ahead of GitHub": {func(int) *http.Response {
 			return reply(429, "", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", unixIn(-time.Hour))
 		}, 1 + maxRateLimitWaits, maxRateLimitWaits * time.Second, 429},
@@ -423,8 +407,8 @@ func TestRetriesFailuresAndRateLimits(t *testing.T) {
 				if test.wantStatus == 0 {
 					expect(t, "error", err, nil)
 					expect(t, "login", text(user.Login), "octocat")
-				} else if !hasStatus(err, test.wantStatus) {
-					t.Errorf("error = %v, want HTTP %d", err, test.wantStatus)
+				} else if want := fmt.Sprintf("HTTP %d: ", test.wantStatus); err == nil || !strings.HasPrefix(describe(err), want) {
+					t.Errorf("error = %v, want %s", err, want)
 				}
 				expect(t, "calls", calls, test.calls)
 				expect(t, "wait", time.Since(start), test.wait)
@@ -447,7 +431,7 @@ func TestRetriesPartialGraphQLResponse(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			bodies = append(bodies, string(body))
+			bodies = append(bodies, strings.TrimSpace(string(body)))
 			if len(bodies) == 1 {
 				res := reply(200, "")
 				res.Body = io.NopCloser(io.MultiReader(
@@ -488,7 +472,7 @@ func TestQueuedRequestsWaitOutRateLimit(t *testing.T) {
 			close(release)
 		}()
 		forEach(make([]int, 5*maxConcurrentRequests), func(int, int) {
-			if err := get(c, c.api.Meta(), noQuery{}, &account{}); err != nil {
+			if _, _, err := c.Meta.Get(context.Background()); err != nil {
 				t.Error(err)
 			}
 		})
@@ -523,7 +507,7 @@ func TestMixedResponsesShareRateLimitPause(t *testing.T) {
 		})
 		send := func(user string) {
 			go func() {
-				if err := get(c, c.api.Users().ByUsername(user), noQuery{}, &account{}); err != nil {
+				if _, _, err := c.Users.Get(context.Background(), user); err != nil {
 					t.Error(err)
 				}
 			}()
@@ -564,7 +548,7 @@ func TestCheckServerDoesNotRetryServerErrors(t *testing.T) {
 func TestSendsExpectedRequests(t *testing.T) {
 	var got []string
 	c := stubClient(t, func(req *http.Request) (*http.Response, error) {
-		expect(t, "Authorization", req.Header["Authorization"], []string{"bearer test-token"})
+		expect(t, "Authorization", req.Header["Authorization"], []string{"Bearer test-token"})
 		expect(t, "User-Agent", req.Header["User-Agent"], []string{"gh-retrieve-commits"})
 		expect(t, "API version", req.Header["X-Github-Api-Version"], []string{"2022-11-28"})
 		got = append(got, req.Header.Get("Accept")+" "+req.URL.String())
@@ -574,23 +558,47 @@ func TestSendsExpectedRequests(t *testing.T) {
 	col.listActivity()
 	col.history("feature")
 	col.compare("a", "b")
-	getDiff(c, col.api().Commits().ByCommit_shaId("a"))
-	get(c, c.api.Users().ByUsername("a/b"), noQuery{}, &account{})
-	listAll[apiCommit](c, col.api().Commits(), repos.ItemItemCommitsRequestBuilderGetQueryParameters{
-		Since: &testWindow.since, Until: &testWindow.until,
-	})
+	c.Repositories.GetCommitRaw(context.Background(), "o.w", "r.-_", "a", github.RawOptions{Type: github.Diff})
+	c.Users.Get(context.Background(), url.PathEscape("a/b"))
+	c.listCommits(col.path("/commits"), url.Values{"since": {"2026-12-14T00:00:00Z"}, "until": {"2026-12-28T00:00:00Z"}})
 	const repo = "https://api.example.com/repos/o.w/r.-_"
 	want := []string{
-		acceptJSON + " " + repo + "/activity?direction=desc&per_page=100",
-		acceptJSON + " " + repo + "/commits?page=1&per_page=100&sha=feature",
-		acceptJSON + " " + repo + "/compare/a...b?page=1&per_page=100",
-		acceptDiff + " " + repo + "/commits/a",
-		acceptJSON + " https://api.example.com/users/a%2Fb",
-		acceptJSON + " " + repo + "/commits?since=2026-12-14T00%3A00%3A00Z&until=2026-12-28T00%3A00%3A00Z",
+		"application/vnd.github.v3+json " + repo + "/activity?direction=desc&per_page=100",
+		"application/vnd.github.v3+json " + repo + "/commits?page=1&per_page=100&sha=feature",
+		"application/vnd.github.v3+json " + repo + "/compare/a...b?page=1&per_page=100",
+		"application/vnd.github.v3.diff " + repo + "/commits/a",
+		"application/vnd.github.v3+json https://api.example.com/users/a%2Fb",
+		"application/vnd.github.v3+json " + repo + "/commits?page=1&per_page=100&since=2026-12-14T00%3A00%3A00Z&until=2026-12-28T00%3A00%3A00Z",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("requests =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
+}
+
+func TestSendsCredentialsToGHESGraphQL(t *testing.T) {
+	c, err := newClient("https://ghe.example.com/api/v3", "test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.transport.base = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		expect(t, "URL", req.URL.String(), "https://ghe.example.com/api/graphql")
+		expect(t, "Authorization", req.Header.Get("Authorization"), "Bearer test-token")
+		return reply(200, `{"data":{}}`), nil
+	})
+	expect(t, "error", c.graphql("query{viewer{login}}", nil, &account{}), nil)
+}
+
+func TestKeepsCommitsListedBesideUnparseableDate(t *testing.T) {
+	commits, issues := collect(t, &fakeGitHub{
+		graph: map[string]node{
+			"root": {"alice", "2026-01-01T00:00:00Z", nil},
+			"good": {"mallory", "2026-12-20T00:00:00Z", []string{"root"}},
+			"odd":  {"mallory", "10000-01-01T00:00:00Z", []string{"good"}},
+		},
+		branches: map[string]string{"main": "root", "side": "odd"},
+	})
+	expectSHAs(t, commits, "good")
+	expect(t, "issues", len(issues), 0)
 }
 
 func TestDetectsGraphQLRateLimitOnlyFromErrors(t *testing.T) {
