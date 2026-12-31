@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -430,6 +431,39 @@ func TestRetriesFailuresAndRateLimits(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRetriesPartialGraphQLResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const query = "query($name: String!){viewer{login}}"
+		variables := map[string]any{"name": "octocat"}
+		wantBody, err := json.Marshal(map[string]any{"query": query, "variables": variables})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var bodies []string
+		c := stubClient(t, func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bodies = append(bodies, string(body))
+			if len(bodies) == 1 {
+				res := reply(200, "")
+				res.Body = io.NopCloser(io.MultiReader(
+					strings.NewReader(`{"data":{"login":"partial"}}`),
+					iotest.ErrReader(io.ErrUnexpectedEOF),
+				))
+				return res, nil
+			}
+			return reply(200, `{"data":{"login":"octocat"}}`), nil
+		})
+		var user account
+		err = c.graphql(query, variables, &user)
+		expect(t, "error", err, nil)
+		expect(t, "login", text(user.Login), "octocat")
+		expect(t, "request bodies", bodies, []string{string(wantBody), string(wantBody)})
+	})
 }
 
 func TestQueuedRequestsWaitOutRateLimit(t *testing.T) {
