@@ -108,13 +108,17 @@ type response struct {
 // noRetryKey marks the context of a request that should fail fast.
 type noRetryKey struct{}
 
+// immediateKey marks the context of a request that should be sent once without
+// waiting for a slot or a rate limit.
+type immediateKey struct{}
+
 // transport adds the waiting and retrying that go-github leaves to its caller.
 type transport struct {
 	base       http.RoundTripper
 	retryDelay time.Duration
 	maxJitter  time.Duration
 
-	mu            sync.Mutex // guards resumeAt and primary in both quotas
+	mu            sync.Mutex // guards resumeAt in both quotas
 	rest, graphQL quota
 }
 
@@ -123,13 +127,6 @@ type transport struct {
 type quota struct {
 	slots    chan struct{}
 	resumeAt time.Time
-	primary  primaryLimit
-}
-
-// primaryLimit is the state GitHub last reported. It is zero until then.
-type primaryLimit struct {
-	limit, remaining int
-	reset            time.Time
 }
 
 func (t *transport) quotaFor(req *http.Request) *quota {
@@ -140,6 +137,10 @@ func (t *transport) quotaFor(req *http.Request) *quota {
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Context().Value(immediateKey{}) != nil {
+		res, _, err := t.sendOnce(req)
+		return res, err
+	}
 	q := t.quotaFor(req)
 	q.slots <- struct{}{}
 	defer func() { <-q.slots }()
@@ -152,7 +153,6 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		t.waitForRateLimit(q)
 		res, body, err := t.sendOnce(req)
 		if err == nil {
-			t.recordLimit(q, res.Header)
 			kind, wait := rateLimit(&response{res.StatusCode, res.Header, body}, waits)
 			if wait > 0 && waits < maxRateLimitWaits {
 				waits++
@@ -208,49 +208,40 @@ func (t *transport) waitForRateLimit(q *quota) {
 	}
 }
 
-func (t *transport) recordLimit(q *quota, header http.Header) {
-	// Some REST endpoints have a limit of their own.
-	if resource := header.Get("X-RateLimit-Resource"); q == &t.rest && resource != "" && resource != "core" {
-		return
+// limitStatus asks GitHub for both primary rate limits. The request does not
+// count against them, and is sent even while other requests are paused.
+func (c *client) limitStatus() string {
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), immediateKey{}, true), 10*time.Second)
+	defer cancel()
+	limits, _, err := c.RateLimit.Get(ctx)
+	rest, graphQL := "not reported", "not reported"
+	switch {
+	case err != nil:
+		rest = "unavailable (" + describe(err) + ")"
+		graphQL = rest
+	case limits != nil:
+		rest, graphQL = describeRate(limits.Core, "requests"), describeRate(limits.GraphQL, "points")
 	}
-	limit, limitErr := strconv.Atoi(header.Get("X-RateLimit-Limit"))
-	remaining, remainingErr := strconv.Atoi(header.Get("X-RateLimit-Remaining"))
-	reset, resetErr := strconv.ParseInt(header.Get("X-RateLimit-Reset"), 10, 64)
-	if limitErr != nil || remainingErr != nil || resetErr != nil {
-		return
-	}
-	latest := primaryLimit{limit, remaining, time.Unix(reset, 0)}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	// Concurrent responses can arrive out of order.
-	if latest.reset.After(q.primary.reset) ||
-		(latest.reset.Equal(q.primary.reset) && latest.remaining < q.primary.remaining) {
-		q.primary = latest
-	}
-}
-
-// limitStatus describes both primary rate limits without sending a request.
-func (t *transport) limitStatus() string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	return "Rate limits remaining:\n" +
-		"  REST:    " + t.rest.status("requests") + "\n" +
-		"  GraphQL: " + t.graphQL.status("points") + "\n"
+		"  Primary (REST): " + rest + c.transport.pauseStatus(&c.transport.rest) + "\n" +
+		"  GraphQL:        " + graphQL + c.transport.pauseStatus(&c.transport.graphQL) + "\n"
 }
 
-func (q *quota) status(unit string) string {
-	status := "not reported by GitHub yet"
-	if p := q.primary; !p.reset.IsZero() {
-		if left := time.Until(p.reset); left > 0 {
-			status = fmt.Sprintf("%d of %d %s, resets in %s", p.remaining, p.limit, unit, left.Round(time.Second))
-		} else {
-			status = fmt.Sprintf("%d of %d %s, reset since the last request", p.limit, p.limit, unit)
-		}
+func describeRate(rate *github.Rate, unit string) string {
+	if rate == nil {
+		return "not reported"
 	}
+	return fmt.Sprintf("%d of %d %s, resets in %s", rate.Remaining, rate.Limit, unit,
+		max(time.Until(rate.Reset.Time), 0).Round(time.Second))
+}
+
+func (t *transport) pauseStatus(q *quota) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if wait := time.Until(q.resumeAt); wait > 0 {
-		status += fmt.Sprintf(" (paused for %s)", wait.Round(time.Second))
+		return fmt.Sprintf(" (paused for %s)", wait.Round(time.Second))
 	}
-	return status
+	return ""
 }
 
 // sendOnce buffers the response, so a connection lost or stalled midway is also

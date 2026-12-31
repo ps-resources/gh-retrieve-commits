@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -283,9 +284,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
+	var checking atomic.Bool
 	stop, ok := watchKeys(os.Stdin, stderr, func(key byte) {
-		if key == 'r' || key == 'R' {
-			fmt.Fprint(stderr, c.transport.limitStatus())
+		// Presses during a check are dropped, so holding r does not queue requests.
+		if (key == 'r' || key == 'R') && checking.CompareAndSwap(false, true) {
+			go func() {
+				defer checking.Store(false)
+				fmt.Fprint(stderr, c.limitStatus())
+			}()
 		}
 	})
 	if ok {

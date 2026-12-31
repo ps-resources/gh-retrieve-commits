@@ -17,9 +17,8 @@ import (
 )
 
 const (
-	historyPageCap = 10
-	pullCommitCap  = 250
-	pageSize       = 100
+	pullCommitCap = 250
+	pageSize      = 100
 )
 
 const pullsQuery = `query($owner:String!,$repo:String!,$cursor:String){
@@ -330,6 +329,7 @@ func (c *collector) compare(base, head string) ([]apiCommit, error) {
 	var commits []apiCommit
 	for page := 1; ; page++ {
 		var data struct {
+			AheadBy      int         `json:"ahead_by"`
 			TotalCommits int         `json:"total_commits"`
 			Commits      []apiCommit `json:"commits"`
 		}
@@ -338,27 +338,36 @@ func (c *collector) compare(base, head string) ([]apiCommit, error) {
 		}
 		commits = append(commits, data.Commits...)
 		if len(data.Commits) == 0 || len(commits) >= data.TotalCommits {
+			// GitHub lists at most 10,000 commits, and total_commits hides the rest.
+			if data.AheadBy > len(commits) {
+				return c.historySince(base, head)
+			}
 			return commits, nil
 		}
 	}
 }
 
+// history returns every commit reachable from head.
 func (c *collector) history(head string) ([]apiCommit, error) {
-	var commits []apiCommit
-	for page := 1; page <= historyPageCap; page++ {
-		query := pageQuery(page)
-		query.Set("sha", head)
-		var data []apiCommit
-		if _, err := c.client.get(c.path("/commits"), query, &data); err != nil {
-			return nil, err
-		}
-		commits = append(commits, data...)
-		if len(data) < pageSize {
-			return commits, nil
-		}
+	return c.client.listCommits(c.path("/commits"), url.Values{"sha": {head}})
+}
+
+// historySince does the same as compare without its size limit, but reads the
+// whole history of both commits.
+func (c *collector) historySince(base, head string) ([]apiCommit, error) {
+	commits, err := c.history(head)
+	if err != nil {
+		return nil, err
 	}
-	c.report("history of "+head, fmt.Sprintf("Stopped after %d commits; older ones were not examined", len(commits)))
-	return commits, nil
+	old, err := c.history(base)
+	if err != nil {
+		return nil, err
+	}
+	inBase := map[string]bool{}
+	for _, commit := range old {
+		inBase[commit.SHA] = true
+	}
+	return slices.DeleteFunc(commits, func(commit apiCommit) bool { return inBase[commit.SHA] }), nil
 }
 
 // commitsSince returns commits reachable from head but not base. Unrelated

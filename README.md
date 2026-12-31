@@ -37,7 +37,7 @@ The output directory defaults to `evidence/<timestamp>` relative to the caller. 
 
 Requests go through [go-github](https://github.com/google/go-github), with rate limits waited out and failed requests retried. Waiting for a primary rate limit to reset can take up to an hour, and waits for repeated secondary rate limits can grow from one minute to 16; progress is logged to stderr. An attempt that takes longer than two minutes is abandoned and retried. Requests that still fail are reported as collection issues.
 
-Press `r` while the command runs in a terminal to show the remaining REST and GraphQL primary rate limits, and any pause in progress. The numbers come from GitHub's most recent response for each API, so checking them does not use any quota. This is unavailable when the command runs in the background, or when stdin or stderr is redirected.
+Press `r` while the command runs in a terminal to show the remaining REST and GraphQL primary rate limits, and any pause in progress. Each press asks GitHub's rate limit endpoint, which does not count against either limit. GitHub Enterprise Server reports an error there when rate limiting is turned off. This is unavailable when the command runs in the background, or when stdin or stderr is redirected.
 
 Exit codes: `0` no collection issues reported; `1` could not run; `2` export saved with incomplete coverage. An export is not a complete account audit log.
 

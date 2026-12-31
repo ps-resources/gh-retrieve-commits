@@ -684,49 +684,32 @@ func TestRateLimitScope(t *testing.T) {
 
 func TestLimitStatus(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		limits := func(resource string, remaining int, reset time.Time) []string {
-			return []string{"X-RateLimit-Resource", resource, "X-RateLimit-Limit", "5000",
-				"X-RateLimit-Remaining", fmt.Sprint(remaining), "X-RateLimit-Reset", fmt.Sprint(reset.Unix())}
-		}
-		var headers []string
-		c := stubClient(t, func(*http.Request) (*http.Response, error) {
-			return reply(200, `{"data":{}}`, headers...), nil
+		start := time.Now()
+		status, body := 200, fmt.Sprintf(`{"resources":{"core":{"limit":15000,"remaining":0,"reset":%d},"graphql":{"limit":10000,"remaining":9983,"reset":%d}}}`,
+			start.Add(time.Hour).Unix(), start.Add(30*time.Minute).Unix())
+		calls := 0
+		c := stubClient(t, func(req *http.Request) (*http.Response, error) {
+			calls++
+			expect(t, "path", req.URL.Path, "/rate_limit")
+			return reply(status, body), nil
 		})
-		check := func(name, rest, graphQL string) {
-			t.Helper()
-			expect(t, name, c.transport.limitStatus(),
-				"Rate limits remaining:\n  REST:    "+rest+"\n  GraphQL: "+graphQL+"\n")
+		// A check must get through while every slot is held by a paused request.
+		for range maxConcurrentRequests {
+			c.transport.rest.slots <- struct{}{}
 		}
-		get := func(next []string) {
-			t.Helper()
-			headers = next
-			if _, _, err := c.Users.Get(context.Background(), "octocat"); err != nil {
-				t.Fatal(err)
-			}
-		}
-		const unknown = "not reported by GitHub yet"
-		check("before any response", unknown, unknown)
+		c.transport.pause(time.Hour, &c.transport.rest)
+		expect(t, "limits", c.limitStatus(), "Rate limits remaining:\n"+
+			"  Primary (REST): 0 of 15000 requests, resets in 1h0m0s (paused for 1h0m0s)\n"+
+			"  GraphQL:        9983 of 10000 points, resets in 30m0s\n")
 
-		reset := time.Now().Add(time.Hour)
-		get(limits("core", 4000, reset))
-		get(limits("core", 4001, reset))
-		check("out of order", "4000 of 5000 requests, resets in 1h0m0s", unknown)
-		get(limits("search", 9, reset.Add(time.Minute)))
-		get(nil)
-		check("unrelated responses", "4000 of 5000 requests, resets in 1h0m0s", unknown)
-
-		headers = limits("graphql", 0, reset)
-		expect(t, "error", c.graphql("query{viewer{login}}", nil, &account{}), nil)
-		c.transport.pause(time.Hour, &c.transport.graphQL)
-		check("paused", "4000 of 5000 requests, resets in 1h0m0s",
-			"0 of 5000 points, resets in 1h0m0s (paused for 1h0m0s)")
-
-		time.Sleep(time.Hour)
-		check("window over", "5000 of 5000 requests, reset since the last request",
-			"5000 of 5000 points, reset since the last request")
-		get(limits("core", 4999, reset.Add(time.Hour)))
-		check("new window", "4999 of 5000 requests, resets in 1h0m0s",
-			"5000 of 5000 points, reset since the last request")
+		status, body = 404, `{"message":"Rate limiting is not enabled."}`
+		expect(t, "disabled", c.limitStatus(), "Rate limits remaining:\n"+
+			"  Primary (REST): unavailable (HTTP 404: Rate limiting is not enabled.) (paused for 1h0m0s)\n"+
+			"  GraphQL:        unavailable (HTTP 404: Rate limiting is not enabled.)\n")
+		status = 502
+		c.limitStatus()
+		expect(t, "calls", calls, 3)
+		expect(t, "wait", time.Since(start), 0)
 	})
 }
 
@@ -861,6 +844,44 @@ func TestKeepsCommitsListedBesideUnparseableDate(t *testing.T) {
 	})
 	expectSHAs(t, commits, "good")
 	expect(t, "issues", len(issues), 0)
+}
+
+func TestReadsHistoryBeyondAPILimits(t *testing.T) {
+	const total, inBase = 1250, 5
+	c := stubClient(t, func(req *http.Request) (*http.Response, error) {
+		query := req.URL.Query()
+		if strings.Contains(req.URL.Path, "/compare/") {
+			return reply(200, fmt.Sprintf(`{"ahead_by":%d,"total_commits":1,"commits":[{"sha":"c%d"}]}`, total-inBase, total)), nil
+		}
+		reachable := total
+		if query.Get("sha") == "base" {
+			reachable = inBase
+		}
+		var page int
+		fmt.Sscan(query.Get("page"), &page)
+		newest := reachable - (page-1)*pageSize
+		oldest := max(newest-pageSize+1, 1)
+		var commits []string
+		for i := newest; i >= oldest; i-- {
+			commits = append(commits, fmt.Sprintf(`{"sha":"c%d"}`, i))
+		}
+		var link []string
+		if oldest > 1 {
+			link = []string{"Link", fmt.Sprintf(`<https://api.example.com/repos/o/r/commits?page=%d>; rel="next"`, page+1)}
+		}
+		return reply(200, "["+strings.Join(commits, ",")+"]", link...), nil
+	})
+	col := &collector{client: c, owner: "o", repo: "r", window: testWindow}
+	for name, test := range map[string]struct {
+		base string
+		want int
+	}{"whole history": {"", total}, "since a base": {"base", total - inBase}} {
+		commits, ok := col.commitsSince(test.base, "head", "step")
+		expect(t, name+" ok", ok, true)
+		expect(t, name+" count", len(commits), test.want)
+		expect(t, name+" oldest", commits[len(commits)-1].SHA, fmt.Sprintf("c%d", total-test.want+1))
+	}
+	expect(t, "issues", len(col.issues), 0)
 }
 
 func TestCommitListsRequireValidJSON(t *testing.T) {
