@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	abs "github.com/microsoft/kiota-abstractions-go"
@@ -68,7 +69,12 @@ func newClient(baseURL, token string) (*client, error) {
 		DelaySeconds: 2,
 		ShouldRetry: func(_ time.Duration, _ int, req *http.Request, res *http.Response) bool {
 			// The rate limit handler has already dealt with 429s.
-			return stateOf(req).maxRetries > 0 && res.StatusCode != http.StatusTooManyRequests
+			state := stateOf(req)
+			if res.StatusCode == http.StatusTooManyRequests || state.retries >= state.maxRetries {
+				return false
+			}
+			state.retries++
+			return true
 		},
 	})
 	adapter, err := kiotahttp.NewNetHttpRequestAdapterWithParseNodeFactoryAndSerializationWriterFactoryAndHttpClient(
@@ -116,15 +122,19 @@ func stateOf(req *http.Request) *requestState {
 type transport struct {
 	base       http.RoundTripper
 	retryDelay time.Duration
+
+	mu       sync.Mutex
+	resumeAt time.Time
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	state := stateOf(req)
 	for {
+		t.waitForRateLimit()
 		res, body, err := t.sendOnce(req, state.body)
 		if err == nil && (res.StatusCode < 500 || res.StatusCode == http.StatusServiceUnavailable ||
 			res.StatusCode == http.StatusGatewayTimeout) {
-			state.signalRateLimit(res, body)
+			t.signalRateLimit(state, res, body)
 			return res, nil
 		}
 		if state.retries >= state.maxRetries {
@@ -155,7 +165,7 @@ func (t *transport) sendOnce(req *http.Request, payload []byte) (*http.Response,
 	return res, body, nil
 }
 
-func (s *requestState) signalRateLimit(res *http.Response, body []byte) {
+func (t *transport) signalRateLimit(s *requestState, res *http.Response, body []byte) {
 	kind, wait := rateLimit(&response{res.StatusCode, res.Header, body})
 	if wait == 0 && res.StatusCode != http.StatusForbidden && res.StatusCode != http.StatusTooManyRequests {
 		return
@@ -167,6 +177,11 @@ func (s *requestState) signalRateLimit(res *http.Response, body []byte) {
 		return
 	}
 	s.waits++
+	t.mu.Lock()
+	if until := time.Now().Add(wait); until.After(t.resumeAt) {
+		t.resumeAt = until
+	}
+	t.mu.Unlock()
 	if res.StatusCode == http.StatusOK {
 		res.StatusCode = http.StatusForbidden
 	}
@@ -178,8 +193,20 @@ func (s *requestState) signalRateLimit(res *http.Response, body []byte) {
 	}
 }
 
-// send holds its slot while the SDK waits. A rate limit applies to the whole
-// token, so this keeps queued requests from running into it too.
+// A rate limit applies to the whole token, including SDK and transport retries.
+func (t *transport) waitForRateLimit() {
+	for {
+		t.mu.Lock()
+		wait := time.Until(t.resumeAt)
+		t.mu.Unlock()
+		if wait <= 0 {
+			return
+		}
+		time.Sleep(wait)
+	}
+}
+
+// send holds its slot while the SDK waits.
 func (c *client) send(info *abs.RequestInformation, accept string, retries int) (*response, error) {
 	c.slots <- struct{}{}
 	defer func() { <-c.slots }()

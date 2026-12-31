@@ -372,6 +372,30 @@ func TestRetriesFailuresAndRateLimits(t *testing.T) {
 		}, 1, 0, 403},
 		"endless server errors": {func(int) *http.Response { return reply(500, "") }, 1 + maxRetries, 14 * time.Second, 500},
 		"endless unavailable":   {func(int) *http.Response { return reply(503, "", "Retry-After", "5") }, 1 + maxRetries, 15 * time.Second, 503},
+		"SDK then transport retries": {func(call int) *http.Response {
+			if call == 1 {
+				return reply(503, "", "Retry-After", "5")
+			}
+			return reply(500, "")
+		}, 1 + maxRetries, 18 * time.Second, 500},
+		"transport then SDK retries": {func(call int) *http.Response {
+			if call == 1 {
+				return reply(500, "")
+			}
+			return reply(504, "", "Retry-After", "5")
+		}, 1 + maxRetries, 11 * time.Second, 504},
+		"alternating retry layers": {func(call int) *http.Response {
+			if call%2 == 1 {
+				return reply(503, "", "Retry-After", "5")
+			}
+			return reply(500, "")
+		}, 1 + maxRetries, 14 * time.Second, 500},
+		"rate limits have a separate budget": {func(call int) *http.Response {
+			if call <= maxRetries {
+				return reply(503, "", "Retry-After", "5")
+			}
+			return reply(429, "", "Retry-After", "1")
+		}, 1 + maxRetries + maxRateLimitWaits, 20 * time.Second, 429},
 		"endless rate limits, clock ahead of GitHub": {func(int) *http.Response {
 			return reply(429, "", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", unixIn(-time.Hour))
 		}, 1 + maxRateLimitWaits, maxRateLimitWaits * time.Second, 429},
@@ -412,13 +436,23 @@ func TestQueuedRequestsWaitOutRateLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reset := time.Now().Add(time.Hour)
 		var rejected atomic.Int32
+		started := make(chan struct{}, maxConcurrentRequests)
+		release := make(chan struct{})
 		c := stubClient(t, func(*http.Request) (*http.Response, error) {
 			if time.Now().Before(reset) {
 				rejected.Add(1)
+				started <- struct{}{}
+				<-release
 				return reply(403, "", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", fmt.Sprint(reset.Unix())), nil
 			}
 			return reply(200, `{}`), nil
 		})
+		go func() {
+			for range maxConcurrentRequests {
+				<-started
+			}
+			close(release)
+		}()
 		forEach(make([]int, 5*maxConcurrentRequests), func(int, int) {
 			if err := get(c, c.api.Meta(), noQuery{}, &account{}); err != nil {
 				t.Error(err)
@@ -426,6 +460,71 @@ func TestQueuedRequestsWaitOutRateLimit(t *testing.T) {
 		})
 		expect(t, "rejected requests", rejected.Load(), maxConcurrentRequests)
 	})
+}
+
+func TestMixedResponsesShareRateLimitPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		releaseSuccesses := make(chan struct{})
+		var calls atomic.Int32
+		var early atomic.Int32
+		c := stubClient(t, func(req *http.Request) (*http.Response, error) {
+			call := calls.Add(1)
+			if call > maxConcurrentRequests && time.Since(start) < 30*time.Second {
+				early.Add(1)
+			}
+			switch req.URL.Path {
+			case "/users/retry":
+				if call == 1 {
+					return reply(503, "", "Retry-After", "5"), nil
+				}
+			case "/users/limited":
+				if call == maxConcurrentRequests {
+					return reply(403, "", "Retry-After", "30"), nil
+				}
+			case "/users/success":
+				<-releaseSuccesses
+			}
+			return reply(200, `{}`), nil
+		})
+		send := func(user string) {
+			go func() {
+				if err := get(c, c.api.Users().ByUsername(user), noQuery{}, &account{}); err != nil {
+					t.Error(err)
+				}
+			}()
+			synctest.Wait()
+		}
+		send("retry")
+		for range maxConcurrentRequests - 2 {
+			send("success")
+		}
+		send("limited")
+		close(releaseSuccesses)
+		send("queued")
+		time.Sleep(29 * time.Second)
+		expect(t, "calls during pause", calls.Load(), maxConcurrentRequests)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		expect(t, "early attempts", early.Load(), 0)
+		expect(t, "total calls", calls.Load(), maxConcurrentRequests+3)
+	})
+}
+
+func TestCheckServerDoesNotRetryServerErrors(t *testing.T) {
+	for _, status := range []int{500, 503, 504} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			calls := 0
+			c := stubClient(t, func(*http.Request) (*http.Response, error) {
+				calls++
+				return reply(status, ""), nil
+			})
+			if _, err := c.checkServer(); err == nil {
+				t.Fatal("expected server error")
+			}
+			expect(t, "calls", calls, 1)
+		})
+	}
 }
 
 func TestSendsExpectedRequests(t *testing.T) {
