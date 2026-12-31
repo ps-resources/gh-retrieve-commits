@@ -101,6 +101,9 @@ func (f *fakeGitHub) start(t *testing.T) *client {
 	})
 	mux.HandleFunc("GET /repos/o/r/activity", func(w http.ResponseWriter, r *http.Request) {
 		events := slices.Clone(f.activity)
+		if events == nil {
+			events = []map[string]any{}
+		}
 		slices.Reverse(events)
 		if f.pageSize > 0 && len(events) > f.pageSize {
 			if r.URL.Query().Get("after") == "" {
@@ -448,6 +451,47 @@ func TestRetriesPartialGraphQLResponse(t *testing.T) {
 		expect(t, "login", text(user.Login), "octocat")
 		expect(t, "request bodies", bodies, []string{string(wantBody), string(wantBody)})
 	})
+}
+
+func TestActivityRequiresValidJSON(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty": "", "whitespace": " \r\n\t", "null": `null`, "null entry": `[null]`, "truncated": `[{"ref":`,
+		"trailing data": `[] {}`, "empty page": `[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			c := stubClient(t, func(req *http.Request) (*http.Response, error) {
+				calls++
+				expect(t, "path", req.URL.Path, "/repos/o/r/activity")
+				expect(t, "direction", req.URL.Query().Get("direction"), "desc")
+				expect(t, "per page", req.URL.Query().Get("per_page"), "100")
+				if calls == 1 {
+					expect(t, "initial cursor", req.URL.Query().Get("after"), "")
+					return reply(200, `[{"activity_type":"push","ref":"refs/heads/gone","after":"abc","timestamp":"2026-12-20T00:00:00Z","actor":{"login":"mallory"}}]`,
+						"Link", `<https://api.example.com/repos/o/r/activity?after=next>; rel="next"`), nil
+				}
+				expect(t, "next cursor", req.URL.Query().Get("after"), "next")
+				return reply(200, body), nil
+			})
+			col := &collector{client: c, owner: "o", repo: "r", window: testWindow}
+			events := col.listActivity()
+			expect(t, "calls", calls, 2)
+			expect(t, "first-page events retained", len(events), 1)
+			expect(t, "event type", events[0].Type, "push")
+			expect(t, "event actor", text(events[0].Actor.Login), "mallory")
+			if name == "empty page" {
+				expect(t, "issues", len(col.issues), 0)
+			} else {
+				expect(t, "issue count", len(col.issues), 1)
+				if len(col.issues) == 1 {
+					expect(t, "issue step", col.issues[0].Step, "repository activity")
+					if !strings.Contains(col.issues[0].Message, "unexpected response") {
+						t.Errorf("issue = %q, want JSON error", col.issues[0].Message)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestQueuedRequestsWaitOutRateLimit(t *testing.T) {

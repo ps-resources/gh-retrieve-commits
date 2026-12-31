@@ -246,7 +246,7 @@ func errorMessage(res *response) string {
 	return http.StatusText(res.status)
 }
 
-// get decodes into this package's types. It is used for commits because
+// get strictly decodes JSON. It also permits local commit types because
 // go-github rejects a whole page if one commit's date cannot be parsed.
 func (c *client) get(path string, query url.Values, out any) (*github.Response, error) {
 	if len(query) > 0 {

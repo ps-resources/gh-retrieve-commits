@@ -382,11 +382,20 @@ func (c *collector) listActivity() []activityEvent {
 	// Activity after --until is kept so older default-branch tips can be worked out.
 	var events []activityEvent
 	c.attempt("repository activity", func() error {
-		opts := &github.ListRepositoryActivityOptions{Direction: "desc", PerPage: pageSize}
+		query := url.Values{"direction": {"desc"}, "per_page": {fmt.Sprint(pageSize)}}
 		for {
-			page, res, err := c.client.Repositories.ListRepositoryActivities(context.Background(), c.owner, c.repo, opts)
+			var page []*github.RepositoryActivity
+			res, err := c.client.get(c.path("/activity"), query, &page)
 			if err != nil {
 				return err
+			}
+			if page == nil {
+				return fmt.Errorf("unexpected response: repository activity is null")
+			}
+			for _, item := range page {
+				if item == nil {
+					return fmt.Errorf("unexpected response: repository activity contains a null entry")
+				}
 			}
 			recent := true
 			for _, item := range page {
@@ -404,7 +413,7 @@ func (c *collector) listActivity() []activityEvent {
 			if !recent || res.After == "" {
 				return nil
 			}
-			opts.After = res.After
+			query.Set("after", res.After)
 		}
 	})
 	slices.Reverse(events)
