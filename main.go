@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,6 +37,9 @@ Uses GitHub CLI authentication for that host. To sign in:
   gh auth login --hostname HOST
 A private certificate authority must be in the system trust store.
 GHES 3.10 and older cannot report pushes, so removed commits will be missed there.
+
+Press r while it runs in a terminal to show the remaining REST and GraphQL rate
+limits.
 
 Output: commits.csv, commits.json, and diffs/<owner>/<repo>/<sha>.diff
 Exit code: 0 complete, 1 could not run, 2 finished but some data is missing.`
@@ -88,6 +93,9 @@ func parseOptions(args []string, now time.Time) (options, error) {
 	}
 	for i, user := range opts.users {
 		opts.users[i] = strings.TrimPrefix(user, "@")
+		if opts.users[i] == "" {
+			return opts, errors.New("The user list must not contain an empty username after removing @.")
+		}
 	}
 	names, err := readList(repos)
 	if err != nil {
@@ -206,9 +214,9 @@ func export(c *client, opts options, stdout, stderr io.Writer) (complete bool, e
 		if strings.Contains(user, "@") {
 			continue
 		}
-		if err := c.get("/users/"+url.PathEscape(user), nil, &account{}); err != nil {
+		if _, _, err := c.Users.Get(context.Background(), url.PathEscape(user)); err != nil {
 			result.Issues = append(result.Issues, issue{"-", "user " + user,
-				clean(fmt.Sprintf("Lookup failed (%v): check for a typo, rename, or deleted account", err))})
+				clean(fmt.Sprintf("Lookup failed (%s): check for a typo, rename, or deleted account", describe(err)))})
 		}
 	}
 
@@ -272,7 +280,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	complete, err := export(newClient(apiURLFor(opts.host), token, stderr), opts, stdout, stderr)
+	c, err := newClient(apiURLFor(opts.host), token)
+	if err != nil {
+		return fail(err)
+	}
+	var checking atomic.Bool
+	stop, ok := watchKeys(os.Stdin, stderr, func(key byte) {
+		// Presses during a check are dropped, so holding r does not queue requests.
+		if (key == 'r' || key == 'R') && checking.CompareAndSwap(false, true) {
+			go func() {
+				defer checking.Store(false)
+				fmt.Fprint(stderr, c.limitStatus())
+			}()
+		}
+	})
+	if ok {
+		defer stop()
+		fmt.Fprintln(stderr, "Press r to show remaining rate limits.")
+	}
+	complete, err := export(c, opts, stdout, stderr)
 	if err != nil {
 		return fail(err)
 	}
