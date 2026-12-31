@@ -89,6 +89,9 @@ func parseOptions(args []string, now time.Time) (options, error) {
 	}
 	for i, user := range opts.users {
 		opts.users[i] = strings.TrimPrefix(user, "@")
+		if opts.users[i] == "" {
+			return opts, errors.New("The user list must not contain an empty username after removing @.")
+		}
 	}
 	names, err := readList(repos)
 	if err != nil {

@@ -601,6 +601,37 @@ func TestKeepsCommitsListedBesideUnparseableDate(t *testing.T) {
 	expect(t, "issues", len(issues), 0)
 }
 
+func TestCommitListsRequireValidJSON(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty": "", "whitespace": " \r\n\t", "truncated": `[{"sha":`,
+		"trailing data": `[] {}`, "empty page": `[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			c := stubClient(t, func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return reply(200, `[{"sha":"first"}]`, "Link",
+						`<https://api.example.com/repos/o/r/commits?page=2>; rel="next"`), nil
+				}
+				return reply(200, body), nil
+			})
+			commits, err := c.listCommits("repos/o/r/commits", nil)
+			expect(t, "calls", calls, 2)
+			if name == "empty page" {
+				expect(t, "error", err, nil)
+				expect(t, "commit count", len(commits), 1)
+				expect(t, "sha", commits[0].SHA, "first")
+			} else {
+				if err == nil {
+					t.Fatal("accepted malformed commit-list response")
+				}
+				expect(t, "partial commits discarded", len(commits), 0)
+			}
+		})
+	}
+}
+
 func TestDetectsGraphQLRateLimitOnlyFromErrors(t *testing.T) {
 	limited := func(body string) bool {
 		return graphQLRateLimited(&response{status: 200, body: []byte(body)})
@@ -656,6 +687,8 @@ func TestParseOptions(t *testing.T) {
 
 	for _, bad := range [][]string{
 		{"--repos", "a/b"},
+		{"--users", "@", "--repos", "a/b"},
+		{"--users", "octocat,@", "--repos", "a/b"},
 		{"--users", "u", "--repos", "a/.."},
 		{"--users", "u", "--repos", "a/b", "extra"},
 		{"--users", "u", "--repos", "a/b", "--days", "0"},
@@ -667,6 +700,17 @@ func TestParseOptions(t *testing.T) {
 		if _, err := parseOptions(bad, now); err == nil {
 			t.Errorf("accepted %v", bad)
 		}
+	}
+}
+
+func TestRejectsEmptyNormalizedUserFromFile(t *testing.T) {
+	list := filepath.Join(t.TempDir(), "users.txt")
+	if err := os.WriteFile(list, []byte("@octocat\n@ # empty login\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := parseOptions([]string{"--users", list, "--repos", "a/b"}, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "empty username") {
+		t.Fatalf("error = %v, want empty username error", err)
 	}
 }
 

@@ -256,7 +256,15 @@ func (c *client) get(path string, query url.Values, out any) (*github.Response, 
 	if err != nil {
 		return nil, err
 	}
-	return c.Do(req, out)
+	var body bytes.Buffer
+	res, err := c.Do(req, &body)
+	if err != nil {
+		return res, err
+	}
+	if err := json.Unmarshal(body.Bytes(), out); err != nil {
+		return res, fmt.Errorf("unexpected response from %s: %w", req.URL, err)
+	}
+	return res, nil
 }
 
 func pageQuery(page int) url.Values {
